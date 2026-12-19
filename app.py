@@ -1,21 +1,25 @@
 """Streamlit entry point for grade diagnostics."""
 from io import BytesIO
 import math
+import os
 from pathlib import Path
 import re
-from zipfile import ZipFile
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 
 from academic import build_academic
-from analysis import export_result, read_workbook
+from analysis import export_result
+from intake import IntakeError, import_workbook
 from llm_comment import GENERATION_TEMPLATE, generate_comment, llm_ready
 from prediction import predict
+from workflow import ReviewState, review_token, workbook_digest
 
 st.set_page_config(page_title="班级成绩分析与学情诊断", page_icon="📊", layout="wide")
 EXAMPLES = Path(__file__).parent / "examples"
+REAL_SOURCE = "上传我的表格"
+FIXTURES_ENABLED = os.getenv("GRADE_ENABLE_FIXTURES") == "1"
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 DEMO = {
     "异常演示": "demo_dirty.xlsx",
@@ -213,7 +217,7 @@ def personal_view(academic):
     source = GENERATION_TEMPLATE
     comment = template
     response_key = (src, sid, batch, template, pass_rate, practice_cutoff, tuple(academic.batch_order))
-    if llm_ready():
+    if FIXTURES_ENABLED and src in DEMO and llm_ready():
         st.caption("可选大模型只接收已核算的匿名数值，生成方式受控；不会发送学号、表格原文或上传文件。")
         if st.button("用已配置的大模型辅助评语"):
             row = report.rank_history[report.rank_history["考试批次"].eq(batch)]
@@ -232,67 +236,125 @@ def personal_view(academic):
             comment, source = previous[1]
             if source == GENERATION_TEMPLATE:
                 st.caption("大模型不可用或响应不合规，已回退规则模板。")
+    if src == REAL_SOURCE:
+        st.caption("实际上传的成绩只使用本地规则评语，不发送给大模型。")
     st.text(comment)
     st.caption(f"生成方式：{source}")
 
 
-st.caption("PYTHON 实践项目 · 课程成绩分析")
+def clear_selected_data():
+    for key in list(st.session_state.keys()):
+        if key in {"parsed_workbook", "academic_view", "approved_review", "personal_sid", "llm_reply"} or key.startswith("personal_exam_"):
+            del st.session_state[key]
+
+
+def reset_workspace():
+    st.session_state["upload_epoch"] = st.session_state.get("upload_epoch", 0) + 1
+    clear_selected_data()
+    st.session_state.pop("file_identity", None)
+    st.session_state.pop("batch_order_text", None)
+    if "work_source" in st.session_state:
+        st.session_state["work_source"] = REAL_SOURCE
+
+
+st.caption("成绩分析工作台 · 本地单机")
 st.title("班级成绩分析与学情诊断")
-st.write("从成绩表定位数据问题，查看班级与个人学情，再用小题证据生成补练建议。")
+st.write("上传成绩工作簿、校验数据、复核统计，再导出正式报告。")
 
 with st.sidebar:
-    st.header("数据和统计口径")
-    src = st.radio("选择数据", ["异常演示", "修正后演示", "大演示", "大演示（含异常）", "上传我的表格"], index=0)
+    st.header("当前工作区")
+    src = st.radio("数据来源（仅开发测试可切换）", [REAL_SOURCE, *DEMO], index=0,
+                   key="work_source") if FIXTURES_ENABLED else REAL_SOURCE
+    st.download_button("下载空白 Excel 模板", (EXAMPLES / "template.xlsx").read_bytes(),
+                       "成绩导入模板.xlsx", mime=XLSX_MIME)
+    st.caption("成绩在本次会话内处理；不保存到账户、数据库或服务端文件，不发送给大模型。")
+    st.button("清空本次工作区", on_click=reset_workspace, help="移除当前上传和复核状态；不会删除已下载的文件。")
+    st.header("统计口径")
     pass_rate = st.slider("及格阈值（%）", 1, 100, 60) / 100
     practice_cutoff = st.slider("补练诊断阈值（%）", 1, 100, 65) / 100
     drop_cutoff = st.slider("下滑预警阈值（百分点）", 1, 100, 10) / 100
     bias_cutoff = st.slider("偏科预警阈值（百分点）", 1, 100, 20) / 100
     with st.expander("调整批次先后顺序"):
-        order_text = st.text_input("考试批次顺序（逗号分隔，从旧到新）", value="")
+        order_text = st.text_input("考试批次顺序（逗号分隔，从旧到新）", key="batch_order_text")
         st.caption("不填用系统默认顺序；非标准批次名请手动核对顺序。")
-    st.download_button("下载空白 Excel 模板", (EXAMPLES / "template.xlsx").read_bytes(),
-                       "成绩导入模板.xlsx", mime=XLSX_MIME)
-    st.caption("缺考不当 0 分；只有实考进入及格率分母。演示表中全部记录均为模拟数据。")
 
-if src == "上传我的表格":
-    uploaded = st.file_uploader("上传 .xlsx 文件", type=["xlsx"], help="成绩表必填；小题成绩与知识点映射可选。")
+if src == REAL_SOURCE:
+    uploaded = st.file_uploader(
+        "上传成绩工作簿（.xlsx）", type=["xlsx"],
+        help="成绩表必填；小题成绩与知识点映射可选，单份不超过 8 MB。",
+        key=f"workbook_{st.session_state.get('upload_epoch', 0)}",
+    )
     if uploaded is None:
-        st.info("先下载侧栏模板，按首行列名填写；学号建议设为文本。")
+        clear_selected_data()
+        st.session_state.pop("file_identity", None)
+        st.info("请上传成绩工作簿。没有可用文件时，先下载侧栏的空白 Excel 模板。")
+        st.markdown("**工作流程**")
+        one, two, three = st.columns(3)
+        one.markdown("**01 上传**\n\n填写模板中的「成绩」工作表；学号建议使用文本格式。")
+        two.markdown("**02 校验与复核**\n\n按 Excel 原始行号修复问题，再核对人数、阈值和批次顺序。")
+        three.markdown("**03 正式导出**\n\n阻塞错误清零且人工复核后，才能生成报告。")
         st.stop()
-    if uploaded.size > 8 * 1024 * 1024:
-        st.error("文件过大，单份最多 8 MB。")
-        st.stop()
-    payload = uploaded.getvalue()
+    payload, filename = uploaded.getvalue(), uploaded.name
 else:
-    payload = (EXAMPLES / DEMO[src]).read_bytes()
-    st.info("当前为模拟数据。两套修正前后示例是不同工作簿，不是对原表的静默改写。")
+    filename = DEMO[src]
+    payload = (EXAMPLES / filename).read_bytes()
+    st.info("正在使用开发测试数据；所有记录均为虚构，导出会标注测试用途。")
 
-try:
-    with ZipFile(BytesIO(payload)) as book:
-        if sum(x.file_size for x in book.infolist()) > 48 * 1024 * 1024:
-            raise ValueError("工作簿解压后过大，请删减无关工作表或拆分。")
-    result = read_workbook(payload, pass_rate, practice_cutoff)
-except (OSError, ValueError, TypeError, KeyError) as error:
-    st.error(f"无法读取工作簿：{error}")
-    st.stop()
-except Exception:
-    st.error("无法读取工作簿：请确认文件是有效的 .xlsx。")
-    st.stop()
+digest = workbook_digest(payload)
+identity = (src, filename, digest)
+if st.session_state.get("file_identity") != identity:
+    clear_selected_data()
+    st.session_state["file_identity"] = identity
+parse_key = (*identity, pass_rate, practice_cutoff)
+cached = st.session_state.get("parsed_workbook")
+if cached is None or cached[0] != parse_key:
+    st.session_state.pop("parsed_workbook", None)
+    st.session_state.pop("academic_view", None)
+    st.session_state.pop("approved_review", None)
+    try:
+        imported = import_workbook(payload, filename, pass_rate=pass_rate, practice_cutoff=practice_cutoff)
+    except IntakeError as error:
+        st.error(f"无法导入工作簿：{error}")
+        st.info("请根据提示修复原文件后重新上传；当前没有生成任何成绩报告。")
+        st.stop()
+    st.session_state["parsed_workbook"] = (parse_key, imported)
+else:
+    imported = cached[1]
+result = imported.result
+source_info = imported.source
+st.text(f"当前文件：{source_info.filename}  |  成绩表 {source_info.row_count} 行  |  工作簿编号 {digest[:12]}")
 
 batch_order = [x.strip() for x in re.split(r"[,，、]", order_text) if x.strip()] or None
-try:
-    academic = build_academic(result, batch_order=batch_order, pass_rate=pass_rate,
-                              drop_threshold=drop_cutoff, imbalance_threshold=bias_cutoff,
-                              practice_cutoff=practice_cutoff)
-except ValueError as error:
-    st.info(f"批次顺序未采用：{error}")
-    academic = build_academic(result, pass_rate=pass_rate, drop_threshold=drop_cutoff,
-                              imbalance_threshold=bias_cutoff, practice_cutoff=practice_cutoff)
+academic_key = (parse_key, tuple(batch_order or ()), drop_cutoff, bias_cutoff)
+academic_cached = st.session_state.get("academic_view")
+if academic_cached and academic_cached[0] == academic_key:
+    academic, order_error = academic_cached[1:]
+else:
+    order_error = False
+    try:
+        academic = build_academic(result, batch_order=batch_order, pass_rate=pass_rate,
+                                  drop_threshold=drop_cutoff, imbalance_threshold=bias_cutoff,
+                                  practice_cutoff=practice_cutoff)
+    except ValueError as error:
+        order_error = True
+        st.session_state.pop("approved_review", None)
+        academic = build_academic(result, pass_rate=pass_rate, drop_threshold=drop_cutoff,
+                                  imbalance_threshold=bias_cutoff, practice_cutoff=practice_cutoff)
+        order_error = str(error)
+    st.session_state["academic_view"] = (academic_key, academic, order_error)
+if order_error:
+    st.info(f"填写的批次顺序未采用：{order_error}。下方使用系统顺序供临时核查，正式报告已暂停。")
 if academic.batch_order:
     st.caption("批次由早到晚：" + " → ".join(academic.batch_order))
 
 bad = int(result.issues["级别"].eq("错误").sum())
 valid = result.valid
+reminders = int(result.issues["级别"].eq("提醒").sum())
+readiness = ReviewState(len(valid), bad, reminders, bool(order_error))
+settings = (pass_rate, practice_cutoff, drop_cutoff, bias_cutoff)
+token = review_token(src, source_info.filename, digest, settings, academic.batch_order)
+if not readiness.can_release or st.session_state.get("approved_review") != token:
+    st.session_state.pop("approved_review", None)
 a, b, c, d = st.columns(4)
 a.metric("有效科目记录", len(valid))
 b.metric("实考科目记录", int(valid["状态"].eq("实考").sum()))
@@ -302,7 +364,7 @@ st.caption("同一学生参加两门科目记两条。指标不代表班级花�
 if bad:
     st.warning(f"检测到 {bad} 条错误提示。无效行已排除，下方所有结果为暂行统计，不代表全班最终成绩。")
 else:
-    st.success("未检出阻塞统计的错误。" if len(valid) else "文件结构可读，但没有有效成绩记录。")
+    st.success("未检出阻塞统计的错误。请复核统计口径后导出。" if len(valid) else "文件结构可读，但没有有效成绩记录。")
 
 quality, overview, insights, delivery, personal, forecast = st.tabs(
     ["01 数据校验", "02 班级成绩", "03 补练建议", "04 报告导出", "05 个人报告", "06 成绩预测"]
@@ -389,11 +451,32 @@ with insights:
         st.caption("每个知识点按有效小题总得分 ÷ 可得分计算；有效记录覆盖率至少 80% 才推荐。缺失小题不当作 0 分。")
 
 with delivery:
-    st.subheader("下载可复算的 Excel 报告")
-    st.write("含班级科目汇总、分数段、知识点诊断、异常清单、有效成绩、统计口径、总分排名、学业预警、个人汇总。导出不受页面筛选限制。")
-    st.download_button("下载分析报告", export_result(result, pass_rate, practice_cutoff, academic=academic),
-                       "学情诊断报告.xlsx", mime=XLSX_MIME, type="primary")
-    st.caption("如上传了真实成绩，报告也含学号和分数。请只在经授权的本地环境处理，避免分享原表或报告。")
+    st.subheader("复核与导出报告")
+    st.write("报告共九张表，包含班级统计、总分排名、预警、个人汇总、问题行和统计口径；不受页面筛选限制。")
+    if not readiness.can_release:
+        st.info("正式报告未开放：" + "；".join(readiness.reasons) + "。检查「01 数据校验」，修正原 Excel 后重新上传。")
+    else:
+        st.caption(f"复核范围：{len(valid)} 条有效记录，{reminders} 条提醒；请核对成绩范围、缺考人数、批次顺序和侧栏阈值。")
+        if st.button("确认复核并生成报告", type="primary"):
+            st.session_state["approved_review"] = token
+        if st.session_state.get("approved_review") == token:
+            if src == REAL_SOURCE:
+                release_scope = f"正式报告（用户已在本会话完成复核）：{source_info.filename}；工作簿编号 {digest[:12]}。"
+                report_name = f"学情诊断报告_{digest[:12]}.xlsx"
+                st.success("已复核，正式报告可以下载。")
+            else:
+                release_scope = f"开发测试报告（全为虚构数据）：{source_info.filename}；工作簿编号 {digest[:12]}。"
+                report_name = f"学情诊断报告_测试数据_{digest[:12]}.xlsx"
+                st.success("已复核，测试报告可以下载。")
+            try:
+                report = export_result(result, pass_rate, practice_cutoff, academic=academic,
+                                       scope=release_scope + "全量工作簿，不受页面筛选影响。")
+            except ValueError:
+                # Worksheets beyond Excel's dimensions cannot become a usable formal report.
+                st.error("报告数据超出 Excel 允许的范围，请拆分成绩表再重试。")
+            else:
+                st.download_button("下载分析报告", report, report_name, mime=XLSX_MIME)
+    st.caption("实际成绩报告可能含学号和分数。仅供被授权的相关人员使用，不要公开分享。")
 
 with personal:
     personal_view(academic)
