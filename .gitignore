@@ -1,0 +1,9 @@
+__pycache__/
+.pytest_cache/
+.venv/
+*.py[cod]
+.DS_Store
+*.xlsx
+!examples/demo_clean.xlsx
+!examples/demo_dirty.xlsx
+!examples/template.xlsx
