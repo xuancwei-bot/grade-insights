@@ -72,15 +72,20 @@ def test_excel_report_is_readable_and_literal_strings():
     assert row[1].value == "001"
 
 
-def test_streamlit_entrypoint_and_demo_switch():
+def test_streamlit_entrypoint_and_demo_switch(monkeypatch):
+    monkeypatch.setenv("GRADE_ENABLE_FIXTURES", "1")
     app = AppTest.from_file(ROOT / "app.py", default_timeout=30).run()
     assert not app.exception
     assert app.title[0].value == "班级成绩分析与学情诊断"
-    assert len(app.warning) == 1
+    assert len(app.get("file_uploader")) == 1 and not app.metric
+    app.radio[0].set_value("异常演示").run()
+    assert not app.exception and len(app.warning) == 1
     app.radio[0].set_value("修正后演示").run()
     assert not app.exception and not app.warning
     assert app.metric[0].value == "20"
-    assert len(app.get("download_button")) == 2
+    assert len(app.get("download_button")) == 1
+    next(b for b in app.button if b.label == "确认复核并生成报告").click().run()
+    assert not app.exception and len(app.get("download_button")) == 2
     app.radio[0].set_value("上传我的表格").run()
     assert not app.exception and len(app.get("file_uploader")) == 1
 

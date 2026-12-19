@@ -62,7 +62,10 @@ def test_unreliable_model_answer_and_network_failure_fall_back(monkeypatch):
 
 def test_real_app_personal_path_warn_to_report_and_offline_demo(monkeypatch):
     monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setenv("GRADE_ENABLE_FIXTURES", "1")
     app = AppTest.from_file(ROOT / "app.py", default_timeout=35).run()
+    assert not app.exception and not app.metric
+    app.radio[0].set_value("异常演示").run()
     assert not app.exception
     assert any(b.label == "导出问题行清单" for b in app.get("download_button"))
     app.radio[0].set_value("修正后演示").run()
