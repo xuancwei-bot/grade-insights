@@ -7,3 +7,7 @@ __pycache__/
 !examples/demo_clean.xlsx
 !examples/demo_dirty.xlsx
 !examples/template.xlsx
+!examples/demo_large.xlsx
+!examples/demo_large_dirty.xlsx
+.env
+.env.*

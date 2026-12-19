@@ -1,6 +1,6 @@
 """Workbook validation, statistics and rule-based recommendations."""
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 import math
 
@@ -13,6 +13,11 @@ KEY = TOTAL[:2] + ["科目"]
 GROUP = ["考试批次", "班级", "科目"]
 ISSUE = ["工作表", "Excel 行", "级别", "类型", "说明"]
 PRACTICE = GROUP + ["知识点", "得分", "可得分", "得分率", "已录/应录", "证据覆盖率", "诊断", "建议"]
+ROSTER = ["考试批次", "学号", "班级", "科目"]
+ITEM_DETAIL = ROSTER + ["题号", "知识点", "小题得分", "小题满分", "得分率", "Excel 行", "练习建议"]
+EXTRA_STATS = ["中位得分率", "样本标准差（得分率）", "样本方差（得分率）", "最高得分率", "最低得分率",
+               "原始中位数（同满分）", "原始样本标准差（同满分）", "原始样本方差（同满分）",
+               "原始最高分（同满分）", "原始最低分（同满分）", "优秀人数", "优秀率"]
 
 
 @dataclass
@@ -22,6 +27,9 @@ class Result:
     groups: pd.DataFrame
     bands: pd.DataFrame
     practice: pd.DataFrame
+    roster: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=ROSTER))
+    item_details: pd.DataFrame = field(default_factory=lambda: pd.DataFrame(columns=ITEM_DETAIL))
+    item_mapping: dict = field(default_factory=dict)
 
 
 def clean(value):
@@ -42,7 +50,7 @@ def table(book, name, required):
     missing = set(required).difference(d.columns)
     if missing:
         raise ValueError(f"「{name}」缺少列：{'、'.join(sorted(missing))}")
-    if any(any(c.startswith(k + ".") for c in d.columns if c not in required) for k in required):
+    if d.columns.duplicated().any() or any(any(c.startswith(k + ".") for c in d.columns if c not in required) for k in required):
         raise ValueError(f"「{name}」有重名列，请保留唯一表头。")
     if len(d) > 100_000:
         raise ValueError(f"「{name}」最多支持 100,000 行。")
@@ -69,11 +77,14 @@ def analyze(raw, items=None, mapping=None, pass_rate=.60, practice_cutoff=.65):
 
     by_key = defaultdict(list)
     malformed_keys = defaultdict(set)
+    roster = []
     for row, values in enumerate(raw[TOTAL].itertuples(index=False, name=None), 2):
         values = [clean(v) for v in values]
         if not any(values):
             continue
         exam, sid, cls, subject, score, max_score, status = values
+        if all([exam, cls, subject]):
+            roster.append((exam, sid, cls, subject))
         if not all([exam, sid, cls, subject]):
             note("成绩", row, "识别列缺失", "考试批次、学号、班级、科目均不能为空。")
             if all([exam, sid, subject]):
@@ -120,18 +131,31 @@ def analyze(raw, items=None, mapping=None, pass_rate=.60, practice_cutoff=.65):
     for group, part in valid.groupby(GROUP, sort=True):
         real = part[part["状态"] == "实考"]
         n, passed = len(real), int(real["及格"].sum())
+        rates = real["得分率"]
+        raw_scores = real["成绩"]
+        raw_comparable = n > 0 and real["满分"].nunique() == 1
+        excellent = int(rates.ge(.90 - 1e-12).sum())
+        def moments(values, comparable=True):
+            if not n or not comparable:
+                return [None] * 5
+            return [values.median(), values.std(ddof=1) if n > 1 else None,
+                    values.var(ddof=1) if n > 1 else None, values.max(), values.min()]
         groups.append([*group, len(part), n, len(part)-n, passed,
-                       passed/n if n else None, real["得分率"].mean() if n else None,
-                       real["成绩"].mean() if n and real["满分"].nunique() == 1 else None])
+                       passed/n if n else None, rates.mean() if n else None,
+                       raw_scores.mean() if raw_comparable else None,
+                       *moments(rates), *moments(raw_scores, raw_comparable),
+                       excellent, excellent/n if n else None])
         for low, high in [(0,.60),(.60,.70),(.70,.80),(.80,.90),(.90,1.01)]:
             count = int(real["得分率"].ge(low).mul(real["得分率"].lt(high)).sum())
             bins.append([*group, f"{low:.0%}–{min(high,1):.0%}" if high <= 1 else "90%–100%（含）", count])
-    summary = pd.DataFrame(groups, columns=GROUP + ["有效记录", "实考人数", "缺考人数", "及格人数", "及格率", "平均得分率", "原始均分（同满分）"])
+    summary = pd.DataFrame(groups, columns=GROUP + ["有效记录", "实考人数", "缺考人数", "及格人数", "及格率", "平均得分率", "原始均分（同满分）"] + EXTRA_STATS)
     bands = pd.DataFrame(bins, columns=GROUP + ["得分率区间", "人数"])
 
     scored = valid[valid["状态"] == "实考"]
     valid_lookup = {tuple(d[k] for k in KEY): d["班级"] for d in scored.to_dict("records")}
     exercise = []
+    item_details = []
+    coverage = defaultdict(set)
     if items is not None and mapping is not None:
         map_by = defaultdict(list)
         for row, vals in enumerate(mapping[MAP].itertuples(index=False, name=None), 2):
@@ -142,7 +166,7 @@ def analyze(raw, items=None, mapping=None, pass_rate=.60, practice_cutoff=.65):
                 note("知识点映射", row, "字段无效", "考试批次、科目、题号不能为空。")
                 continue
             map_by[exam, subject, item].append((row, point, amount(possible), advice))
-        mapped, coverage = {}, defaultdict(set)
+        mapped = {}
         for key, rows in map_by.items():
             if len(rows) != 1:
                 for row, *_ in rows:
@@ -177,6 +201,7 @@ def analyze(raw, items=None, mapping=None, pass_rate=.60, practice_cutoff=.65):
                 note("小题成绩", row, "小题分无效", f"请输入 0 至 {poss:g} 的数字。")
                 continue
             obtained[exam, cls, subject, point].append((n, poss, advice))
+            item_details.append([exam, sid, cls, subject, item, point, n, poss, n/poss, row, advice])
         real_counts = scored.groupby(GROUP).size().to_dict()
         for (exam, cls, subject, point), rows in sorted(obtained.items()):
             n = len(rows)
@@ -191,10 +216,12 @@ def analyze(raw, items=None, mapping=None, pass_rate=.60, practice_cutoff=.65):
         note("小题分析", None, "缺少工作表", "需要同时提供「小题成绩」和「知识点映射」，只分析科目总成绩。", "提醒")
 
     issues = pd.DataFrame(issues, columns=ISSUE).sort_values(["工作表", "Excel 行", "类型"], kind="stable")
-    return Result(valid, issues, summary, bands, pd.DataFrame(exercise, columns=PRACTICE))
+    return Result(valid, issues, summary, bands, pd.DataFrame(exercise, columns=PRACTICE),
+                  pd.DataFrame(roster, columns=ROSTER).drop_duplicates(),
+                  pd.DataFrame(item_details, columns=ITEM_DETAIL), dict(coverage))
 
 
-def export_result(result, pass_rate, practice_cutoff):
+def export_result(result, pass_rate, practice_cutoff, *, academic=None, scope=None):
     """Multi-sheet in-memory report flow, adapted from upstream MIT project."""
     buf = BytesIO()
     tables = {
@@ -206,7 +233,29 @@ def export_result(result, pass_rate, practice_cutoff):
                      "有效记录仅指通过校验的记录，不是班级花名册；缺考不算 0 分。"],
         }),
     }
-    percent = {"得分率", "及格率", "平均得分率", "证据覆盖率"}
+    if academic is not None:
+        scope_text = str(scope) if scope else "全量工作簿，不受页面筛选影响"
+        extra_method = [
+            ("V2 导出范围", scope_text),
+            ("中位数、最高／最低", "实考记录；同组不同满分仅显示归一化指标"),
+            ("样本标准差／方差", "样本方差分母为 n−1；标准差为方差平方根；n<2 留空"),
+            ("优秀率", "得分率 ≥90% 的实考人数 ÷ 实考人数；无实考则留空"),
+            ("总得分率", "各科归一化得分率算术均值，每科等权；缺科保留但不排名"),
+            ("原始总分", "仅全科实考且该生各科满分一致时展示；名次按归一化总得分率"),
+            ("排序与名次", "按考试批次 dense 排名（同分同名次，下一名不跳号）；班级筛选不改变批次名次；得分率保留12位小数后比较"),
+            ("应考科目", "依据原表同批次同班已观察到的科目，含异常行；并非额外花名册；冲突、缺考及缺失均不视为实考"),
+            ("批次比较顺序", " → ".join(academic.batch_order) or "无批次"),
+            ("及格预警", f"单科得分率低于及格阈值 {pass_rate:.0%}"),
+            ("下滑预警", f"相邻完整且相同科目范围的两批次总率下降严格超过 {academic.drop_threshold*100:g} 个百分点"),
+            ("偏科预警", f"两门或以上实考科目；该科低于本人实考科目均值严格超过 {academic.imbalance_threshold*100:g} 个百分点，且低于该班该科均值"),
+            ("学科相关性", "在同一批次按学号配对，仅共同实考；n≥8 且两科取值均非常量才计算 Pearson r；相关不等于因果"),
+            ("预测方法与限制", "按学生分组固定训练/测试划分；前两个批次总率预测第三个，不用测试标签训练；最近两个批次代入做下一次参考，不能当结论"),
+            ("个人汇总", "按批次记录模板评语及已计算事实；不会向外发送报告，也不导出大模型评语"),
+        ]
+        tables["统计口径"] = pd.concat([tables["统计口径"], pd.DataFrame(extra_method, columns=["项目","说明"])], ignore_index=True)
+        tables.update({"总分排名": academic.ranks, "学业预警": academic.warnings, "个人汇总": academic.personal_summary()})
+    percent = {"得分率", "及格率", "平均得分率", "证据覆盖率", "中位得分率", "最高得分率", "最低得分率",
+               "样本标准差（得分率）", "优秀率", "总得分率", "当前得分率", "参照得分率", "差距"}
     with pd.ExcelWriter(buf, engine="xlsxwriter", engine_kwargs={"options": {"strings_to_formulas": False, "strings_to_urls": False}}) as writer:
         fmt = writer.book.add_format({"num_format": "0.0%"})
         for name, frame in tables.items():
